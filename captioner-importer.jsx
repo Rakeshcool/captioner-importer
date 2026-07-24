@@ -2,15 +2,14 @@
  * Caption Importer for Adobe After Effects 2026
  * ===============================================
  *
- * Reads an ElevenLabs caption JSON file (or any JSON with segments[]
- * containing start/end/text in seconds) and imports every segment
- * as a timed text layer on the After Effects timeline.
+ * Reads caption files (.json / .srt / .vtt / .tsv) and imports every
+ * segment as a timed text layer on the After Effects timeline.
  *
  * Features
- *   • Native file browser — pick any JSON file from anywhere
+ *   • Native file browser — pick any caption file (JSON / SRT / VTT / TSV)
  *   • Creates a new composition or adds to the active one
  *   • Each segment → one text layer with correct in/out point
- *   • Optional word-by-word layers for granular timing (no segment layers)
+ *   • Word-by-word layers for JSON files with word-level data
  *   • Composition markers at segment boundaries
  *   • Centred, styled text — no background, no existing layers removed
  *
@@ -210,12 +209,169 @@ if (typeof String.prototype.trim !== "function") {
         return null;
     }
 
+    // ————————————————————————————————
+    //  Format parsers  (SRT, VTT, TSV)
+    // ————————————————————————————————
+
+    function getFileExt(path) {
+        var parts = String(path).split(".");
+        return parts.length > 1 ? parts[parts.length - 1].toLowerCase() : "";
+    }
+
+    // Shared timestamp → seconds  (works with both SRT commas & VTT dots)
+    function parseStamp(stamp) {
+        var s = String(stamp).replace(",", ".").trim();
+        var parts = s.split(":");
+        if (parts.length === 3) {
+            return parseInt(parts[0], 10) * 3600 +
+                   parseInt(parts[1], 10) * 60 +
+                   parseFloat(parts[2]);
+        }
+        if (parts.length === 2) {
+            return parseInt(parts[0], 10) * 60 +
+                   parseFloat(parts[1]);
+        }
+        return parseFloat(s);
+    }
+
+    // ── SRT ──
+    function parseSRT(content) {
+        content = String(content).replace(/\r\n/g, "\n");
+        var blocks = content.split(/\n\n+/);
+        var out = [];
+        for (var b = 0; b < blocks.length; b++) {
+            var block = String(blocks[b]).trim();
+            if (block === "") continue;
+            var lines = block.split("\n");
+            var timeLine = "";
+            var textLines = [];
+            var found = false;
+            for (var li = 0; li < lines.length; li++) {
+                if (String(lines[li]).indexOf("-->") !== -1) {
+                    timeLine = lines[li];
+                    found = true;
+                } else if (found) {
+                    textLines.push(lines[li]);
+                }
+            }
+            if (!found) continue;
+            var parts = String(timeLine).split("-->", 2);
+            if (parts.length < 2) continue;
+            var st = parseStamp(parts[0]);
+            var en = parseStamp(parts[1]);
+            if (en > st) {
+                out.push({ start: st, end: en, text: textLines.join("\n").trim() });
+            }
+        }
+        return out;
+    }
+
+    // ── VTT ──
+    function parseVTT(content) {
+        content = String(content).replace(/\r\n/g, "\n");
+        var blocks = content.split(/\n\n+/);
+        var out = [];
+        for (var b = 0; b < blocks.length; b++) {
+            var block = String(blocks[b]).trim();
+            if (block === "" || block.indexOf("WEBVTT") === 0) continue;
+            var lines = block.split("\n");
+            var timeLine = "";
+            var textLines = [];
+            var found = false;
+            for (var li = 0; li < lines.length; li++) {
+                if (String(lines[li]).indexOf("-->") !== -1) {
+                    timeLine = lines[li];
+                    found = true;
+                } else if (found) {
+                    textLines.push(lines[li]);
+                }
+            }
+            if (!found) continue;
+            var parts = String(timeLine).split("-->", 2);
+            if (parts.length < 2) continue;
+            var st = parseStamp(parts[0]);
+            var en = parseStamp(parts[1]);
+            if (en > st) {
+                out.push({ start: st, end: en, text: textLines.join("\n").trim() });
+            }
+        }
+        return out;
+    }
+
+    // ── TSV  (tab-separated: start_ms \t end_ms \t text) ──
+    function parseTSV(content) {
+        content = String(content).replace(/\r\n/g, "\n").trim();
+        var lines = content.split("\n");
+        var out = [];
+        for (var i = 0; i < lines.length; i++) {
+            var line = String(lines[i]).trim();
+            if (line === "") continue;
+            // Skip header row if it starts with "start"
+            if (i === 0 && /^start\s/i.test(line)) continue;
+            var cols = String(line).split("\t");
+            if (cols.length < 3) {
+                cols = String(line).split(/\s+/);
+            }
+            if (cols.length >= 3) {
+                var startMS = parseFloat(String(cols[0]).trim());
+                var endMS   = parseFloat(String(cols[1]).trim());
+                var text    = cols.slice(2).join(" ").trim();
+                if (!isNaN(startMS) && !isNaN(endMS) && text !== "") {
+                    out.push({ start: startMS / 1000, end: endMS / 1000, text: text });
+                }
+            }
+        }
+        return out;
+    }
+
+    // ── comma split helper ──
+    // Splits text at commas into sub-segments with timing proportional
+    // to each part's character count relative to the full text.
+    function splitAtCommas(text, startTime, endTime) {
+        var parts = text.split(",");
+        if (parts.length <= 1) return null;
+
+        // Trim whitespace from each part and count meaningful chars
+        var trimmed = [];
+        var charCounts = [];
+        var totalChars = 0;
+        for (var si = 0; si < parts.length; si++) {
+            var t = parts[si].trim();
+            if (t === "") continue;
+            trimmed.push(t);
+            // use a weighted count so shorter parts still get fair time
+            var c = t.length;
+            charCounts.push(c);
+            totalChars += c;
+        }
+        if (trimmed.length <= 1) return null;
+
+        var duration = endTime - startTime;
+        var result = [];
+        var currentTime = startTime;
+
+        for (var si = 0; si < trimmed.length; si++) {
+            var proportion = charCounts[si] / totalChars;
+            var partDuration = duration * proportion;
+            var partEnd = (si === trimmed.length - 1)
+                ? endTime
+                : currentTime + partDuration;
+            result.push({
+                text:  trimmed[si],
+                start: currentTime,
+                end:   partEnd
+            });
+            currentTime = partEnd;
+        }
+        return result;
+    }
+
     // ====================================================================
     //  1.  Native file browser  —  user picks any JSON file
     // ====================================================================
     var srcFile = File.openDialog(
-        "Select a caption JSON file",
-        "JSON files:*.json;All files:*"
+        "Select a caption file",
+        "Caption files:*.json;*.srt;*.vtt;*.tsv;All files:*"
     );
 
     if (!srcFile) {
@@ -224,42 +380,68 @@ if (typeof String.prototype.trim !== "function") {
     }
 
     // ====================================================================
-    //  2.  Read & parse the JSON
+    //  2.  Read & detect file format, then parse
     // ====================================================================
     srcFile.open("r");
-    var jsonStr = srcFile.read();
+    var rawContent = srcFile.read();
     srcFile.close();
 
-    if (jsonStr === "" || jsonStr === undefined) {
+    if (rawContent === "" || rawContent === undefined) {
         alert("The selected file is empty:\n" + srcFile.fsName);
         return null;
     }
 
-    var captionData;
-    try {
-        captionData = JSON.parse(jsonStr);
-    } catch (e) {
-        alert(
-            "Failed to parse JSON.\n\n" +
-            "File: " + srcFile.fsName + "\n" +
-            "Error: " + (e.message || e)
-        );
-        return null;
+    var ext      = getFileExt(srcFile.name);
+    var segments = null;
+    var captionData = null;   // non-null only for JSON (carries language, words)
+
+    if (ext === "json") {
+        try {
+            captionData = JSON.parse(rawContent);
+        } catch (e) {
+            alert("Failed to parse JSON:\n" + srcFile.fsName + "\n" + (e.message || e));
+            return null;
+        }
+        if (captionData && captionData.segments && captionData.segments.length > 0) {
+            segments = captionData.segments;
+        }
+    } else if (ext === "srt") {
+        segments = parseSRT(rawContent);
+    } else if (ext === "vtt") {
+        segments = parseVTT(rawContent);
+    } else if (ext === "tsv") {
+        segments = parseTSV(rawContent);
+    } else {
+        // Unknown extension — try JSON as a last resort
+        try {
+            captionData = JSON.parse(rawContent);
+            if (captionData && captionData.segments && captionData.segments.length > 0) {
+                segments = captionData.segments;
+            }
+        } catch (e2) { /* not JSON either */ }
+        if (!segments) {
+            alert(
+                "Unsupported file format.\n\n" +
+                "Supported:  .json  .srt  .vtt  .tsv\n" +
+                "File: " + srcFile.fsName
+            );
+            return null;
+        }
     }
 
-    var segments = captionData.segments;
     if (!segments || segments.length === 0) {
-        alert("The JSON file contains no 'segments' array.\n" + srcFile.fsName);
+        alert("No caption segments found in:\n" + srcFile.fsName);
         return null;
     }
 
     // ── compute summary for the options dialog ──
     var lastEnd = 0;
     var totalWordCount = 0;
+    var hasWords = false;
     for (var s = 0; s < segments.length; s++) {
         var seg = segments[s];
         if (seg.end > lastEnd) lastEnd = seg.end;
-        if (seg.words) totalWordCount += seg.words.length;
+        if (seg.words) { totalWordCount += seg.words.length; hasWords = true; }
     }
 
     // ====================================================================
@@ -278,14 +460,18 @@ if (typeof String.prototype.trim !== "function") {
     infoGroup.margins = [12, 16, 12, 12];
     infoGroup.spacing = 4;
     infoGroup.add("statictext", undefined, srcFile.name);
-    var summaryLine = infoGroup.add(
-        "statictext",
-        undefined,
+
+    var summaryStr =
         "Segments: " + segments.length +
-        "  |  Words: " + totalWordCount +
         "  |  Duration: " + lastEnd.toFixed(1) + "s" +
-        "  |  Language: " + (captionData.language || "?")
-    );
+        "  |  Format: " + ext.toUpperCase();
+    if (hasWords) {
+        summaryStr += "  |  Words: " + totalWordCount;
+    }
+    if (captionData && captionData.language) {
+        summaryStr += "  |  Language: " + captionData.language;
+    }
+    var summaryLine = infoGroup.add("statictext", undefined, summaryStr);
     summaryLine.alignment = "fill";
 
     // -- Options --
@@ -298,9 +484,37 @@ if (typeof String.prototype.trim !== "function") {
     var wordCheck   = optsGroup.add(
         "checkbox",
         undefined,
-        "Create word-by-word layers (gold, below centre)"
+        "Create word-by-word layers (JSON files only, gold below centre)"
     );
     wordCheck.value = false;
+    // Word-by-word only available for JSON with word-level data
+    if (!hasWords) {
+        wordCheck.enabled = false;
+    }
+
+    var commaCheck  = optsGroup.add(
+        "checkbox",
+        undefined,
+        "Split text at commas (create separate layers with proportional timing)"
+    );
+    commaCheck.value = false;
+    // Comma split only makes sense when NOT doing word-by-word
+    wordCheck.onClick = function () {
+        if (wordCheck.value) {
+            commaCheck.value = false;
+            commaCheck.enabled = false;
+        } else {
+            commaCheck.enabled = true;
+        }
+    };
+    commaCheck.onClick = function () {
+        if (commaCheck.value) {
+            wordCheck.value = false;
+            wordCheck.enabled = false;
+        } else if (hasWords) {
+            wordCheck.enabled = true;
+        }
+    };
 
     var markerCheck = optsGroup.add(
         "checkbox",
@@ -334,9 +548,10 @@ if (typeof String.prototype.trim !== "function") {
             return;
         }
         userChoice = {
-            wordLayers: wordCheck.value,
-            markers:    markerCheck.value,
-            fps:        fps
+            wordLayers:    wordCheck.value,
+            splitCommas:   commaCheck.value,
+            markers:       markerCheck.value,
+            fps:           fps
         };
         dlg.close();
     };
@@ -355,9 +570,10 @@ if (typeof String.prototype.trim !== "function") {
     // ====================================================================
     var comp, compName, isNewComp;
 
-    // In word-by-word mode, add captions to the currently active comp
-    // so existing layers (video, audio, etc.) stay untouched.
-    if (userChoice.wordLayers &&
+    // Add captions to the currently active comp when using word-by-word
+    // or comma-split mode, so existing layers (video, audio, etc.)
+    // stay untouched.
+    if ((userChoice.wordLayers || userChoice.splitCommas) &&
         app.project.activeItem !== null &&
         app.project.activeItem instanceof CompItem) {
         comp      = app.project.activeItem;
@@ -368,7 +584,7 @@ if (typeof String.prototype.trim !== "function") {
             comp.duration = compDuration;
         }
     } else {
-        compName  = srcFile.name.replace(/\.json$/i, "") || CFG.defaultCompName;
+        compName  = srcFile.name.replace(/\.(json|srt|vtt|tsv)$/i, "") || CFG.defaultCompName;
         comp      = app.project.items.addComp(
             compName,
             CFG.compWidth,
@@ -414,34 +630,70 @@ if (typeof String.prototype.trim !== "function") {
 
         // ── segment text layer  (skipped in word-by-word mode) ──
         if (!userChoice.wordLayers) {
-            var segLayer = comp.layers.addText(text);
-            segLayer.name = "Caption " + (si + 1);
-
-            if (startTime < 0) startTime = 0;
-            segLayer.inPoint  = startTime;
-            segLayer.outPoint = endTime;
-
-            // style
-            var td = segLayer.property("Source Text").value;
-            td.resetCharStyle();
-            td.font           = CFG.fontFamily;
-            td.fontSize       = CFG.fontSize;
-            td.fillColor      = CFG.textColor;
-            td.justification  = ParagraphJustification.CENTER_JUSTIFY;
-
-            // shrink long text a bit
-            if (text.length > 50) {
-                td.fontSize = Math.max(CFG.fontSize * 0.75, 32);
+            // ── comma-split sub-layers ──
+            var subLayers = null;
+            if (userChoice.splitCommas) {
+                subLayers = splitAtCommas(text, startTime, endTime);
             }
-            segLayer.property("Source Text").setValue(td);
 
-            // centre in frame (use actual comp size, not CFG, in case of existing comp)
-            var pos = segLayer.property("Position").value;
-            pos[0] = comp.width / 2;
-            pos[1] = comp.height / 2;
-            segLayer.property("Position").setValue(pos);
+            if (subLayers && subLayers.length > 0) {
+                // Create one layer per comma-split part
+                for (var subi = 0; subi < subLayers.length; subi++) {
+                    var sub = subLayers[subi];
+                    var subLayer = comp.layers.addText(sub.text);
+                    subLayer.name = "Caption " + (si + 1) + "." + (subi + 1);
 
-            layersCreated++;
+                    var subStart = Math.max(sub.start, 0);
+                    subLayer.inPoint  = subStart;
+                    subLayer.outPoint = sub.end;
+
+                    var std = subLayer.property("Source Text").value;
+                    std.resetCharStyle();
+                    std.font           = CFG.fontFamily;
+                    std.fontSize       = CFG.fontSize;
+                    std.fillColor      = CFG.textColor;
+                    std.justification  = ParagraphJustification.CENTER_JUSTIFY;
+
+                    if (sub.text.length > 50) {
+                        std.fontSize = Math.max(CFG.fontSize * 0.75, 32);
+                    }
+                    subLayer.property("Source Text").setValue(std);
+
+                    var subPos = subLayer.property("Position").value;
+                    subPos[0] = comp.width / 2;
+                    subPos[1] = comp.height / 2;
+                    subLayer.property("Position").setValue(subPos);
+
+                    layersCreated++;
+                }
+            } else {
+                // Original single-segment layer
+                var segLayer = comp.layers.addText(text);
+                segLayer.name = "Caption " + (si + 1);
+
+                if (startTime < 0) startTime = 0;
+                segLayer.inPoint  = startTime;
+                segLayer.outPoint = endTime;
+
+                var td = segLayer.property("Source Text").value;
+                td.resetCharStyle();
+                td.font           = CFG.fontFamily;
+                td.fontSize       = CFG.fontSize;
+                td.fillColor      = CFG.textColor;
+                td.justification  = ParagraphJustification.CENTER_JUSTIFY;
+
+                if (text.length > 50) {
+                    td.fontSize = Math.max(CFG.fontSize * 0.75, 32);
+                }
+                segLayer.property("Source Text").setValue(td);
+
+                var pos = segLayer.property("Position").value;
+                pos[0] = comp.width / 2;
+                pos[1] = comp.height / 2;
+                segLayer.property("Position").setValue(pos);
+
+                layersCreated++;
+            }
         }
 
         // ── word-by-word layers ──
